@@ -7,8 +7,7 @@ For every patient and every short-axis slice z where BOTH labelled frames
 
   <out>/pairs_edes/{train,holdout}/<patient>_s<zz>.mat
         im_ED, im_ES, lbl_ED, lbl_ES, myo_ED, myo_ES      (AdaCS .mat format,
-        the same keys prep_myops_pairs.py wrote, so bash/adacs_train.sh and
-        scripts/diagnose_flow.py work unchanged)
+        so bash/adacs_train.sh trains on them unchanged)
   <out>/frames/{train,holdout}/<patient>_s<zz>.npz
         frames (T,256,256) float16, ed, es, lbl_ED, lbl_ES  (all time frames of
         that slice, for flow-across-all-frames / consistency checks)

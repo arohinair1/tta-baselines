@@ -1,184 +1,155 @@
-# tta-baselines
+# Sequential test-time adaptation for cardiac cine MRI
 
-Reproduction of the test-time-adaptation baselines from
-[26nicolet/pseudolabel](https://github.com/26nicolet/pseudolabel) (Nicole's fork) and its
-upstream [Voldemort108X/pttea_seg](https://github.com/Voldemort108X/pttea_seg)
-(Zhang et al., *Progressive Test Time Energy Adaptation for Medical Image Segmentation*, ICCV 2025),
-wrapped so that only the **loss** and **adaptation** pieces are exposed.
+Code for the senior thesis *When does test-time adaptation help? Sequential energy and
+pseudolabel adaptation for cardiac MRI segmentation* (Yale, CS/Economics, 2027).
 
-Both repos are vendored **unmodified** as git submodules under `external/`. Every fix
-needed to run them lives in `tta_wrapper/_bootstrap.py` so it is obvious what had to change.
+The question: a UNet trained on ACDC is applied to M&Ms scans from scanners it has never
+seen. Does adapting it frame by frame along the cine sequence, using an energy loss
+(PTTEA), a motion-propagated pseudolabel loss, or both, beat adapting each image on its
+own? And for which slices does adaptation help at all?
+
+The pipeline walks each slice from end-diastole to end-systole and back, adapts only the
+BatchNorm scale/shift parameters at each visited frame, and scores the end frame against
+ground truth. Five arms are compared on every slice: no adaptation, BN statistics switch
+only, energy loss, pseudolabel loss, and energy + pseudolabel. The per-sequence gains are
+then analysed with patient-clustered regressions.
+
+## Layout
 
 ```
 tta-baselines/
-├── external/
-│   ├── pttea_seg/        upstream: code + checkpoints/ + example_data/ (24 ACDC slices)
-│   └── pseudolabel/      Nicole's fork: adds pseudolabel TTA, eval_tta.py, registration
-├── tta_wrapper/
-│   ├── _bootstrap.py     sys.path + compat patches (no edits to external/)
-│   ├── losses.py         <- all loss terms, isolated and documented
-│   ├── adapt.py          <- TTA loop (reproduces run_pttea.py AND eval_tta.py)
-│   ├── models.py         checkpoint loading
-│   ├── data.py           .mat slice loading / preprocessing / case grouping
-│   └── metrics.py        Dice / IoU / ASD re-exported from eval_tta
-├── scripts/reproduce.py  runs every baseline, writes results/<run>/RESULTS.md
-├── tests/test_losses.py  proves the wrapper == the original code
-└── results/example_acdc/ numbers from this machine (CPU)
+├── external/                 unmodified upstream code, as git submodules
+│   ├── pttea_seg/            PTTEA (Zhang et al., ICCV 2025): UNet + energy model + ACDC checkpoints
+│   ├── pseudolabel/          pseudolabel TTA fork of pttea_seg (eval_tta.py, Demons/affine registration)
+│   └── AdaCS/                AdaCS (Zhang et al., ECCV 2024): VoxelMorph-style motion model + training script
+├── tta_wrapper/              thin wrapper around external/; nothing in external/ is edited
+│   ├── _bootstrap.py         sys.path + Python 3.11 / torch 2.x compat patches
+│   ├── losses.py             energy loss, pseudolabel CE / GCE, entropy, energy-model training loss
+│   ├── adapt.py              TENT-style adaptation loop (adapt_slice), BN param-delta, energy cleanup
+│   ├── flow.py               FlowRegistrar: AdaCS/VoxelMorph flow + warp, drop-in for Demons/affine
+│   ├── models.py, data.py, metrics.py, interface.py
+├── scripts/                  the pipeline, in the order the thesis uses it (see below)
+├── bash/                     Slurm jobs for Bouchet (Yale HPC) that run the scripts
+├── tests/                    wrapper == upstream code; flow/warp sanity checks
+├── reference/                PTTEA Table 1 numbers for the reproduction check
+├── scripts/legacy/, bash/legacy/   diagnosis-phase tools not used by the thesis pipeline
+└── results/                  (gitignored) every run writes RESULTS.md / metrics.json / per_frame.csv here
 ```
 
 ## Setup
 
 ```bash
-git clone --recurse-submodules <this repo>   # or: git submodule update --init
+git clone --recurse-submodules <this repo>
 cd tta-baselines
 pip install -r requirements.txt
-python -m pytest tests -q                    # 10 tests, ~15 s on CPU
-python scripts/reproduce.py                  # all 7 baselines, ~5 min on CPU
+python -m pytest tests -q
 ```
 
-On Bouchet, `module load PyTorch/2.9.1-foss-2024a-CUDA-12.8.0` then
-`pip install --user SimpleITK monai h5py nibabel tensorboard pytest`, and pass `--device cuda`.
+On Bouchet: `module load PyTorch/2.9.1-foss-2024a-CUDA-12.8.0 torchvision/0.24.1-foss-2024a-CUDA-12.8.0`,
+then `pip install --user SimpleITK monai h5py nibabel neurite pystrum scikit-image statsmodels`.
+Every `bash/*.sh` is a Slurm job: `mkdir -p slurm_logs && sbatch bash/<job>.sh`.
 
-## What is reproduced
+Data (not in the repo): M&Ms (`OpenDataset/Testing/<patient>/<patient>_sa.nii.gz` + `_sa_gt`,
+plus the metadata csv for vendor), MyoPS processed slices, and the ACDC example slices
+bundled in `external/pttea_seg/example_data`.
 
-Everything runs on the upstream checkpoints (`unet_acdc_seg.pt`, `unet_acdc_energy.pt`,
-trained on ACDC) and the 24 bundled ACDC example slices (12 patients × ED/ES). Nicole's
-own trained checkpoints and the full ACDC / MnM / LVQuant / MyoPS datasets are **not** in
-either repo (gitignored), so those numbers need her files; see "What you need from Nicole".
+## Pipeline
 
-| baseline | original script | wrapper call |
-|---|---|---|
-| `no_adapt` | `eval.py` | `predict_no_adapt` |
-| `pttea` | `run_pttea.py` (energy only, 10 iters, no early stop) | `adapt_slice(strategy='none', variant='pttea')` |
-| `pttea_evaltta` | `eval_tta.py` on a first slice (energy only + early stop) | `adapt_slice(strategy='none', variant='eval_tta')` |
-| `pl_hard` | `eval_tta.py --pseudolabel_strategy hard` | `adapt_slice(strategy='hard')` |
-| `pl_hard_affine` | `... --registration affine` | `adapt_slice(strategy='hard', registration='affine')` |
-| `pl_confidence` | `... --pseudolabel_strategy confidence` | `adapt_slice(strategy='confidence')` |
-| `pl_entropy` | `... --pseudolabel_strategy entropy` | `adapt_slice(strategy='entropy')` |
+Each step names the thesis section it produces.
 
-Results on the example slices, CPU, `lr=0.01`, 10 iterations, `results/example_acdc/RESULTS.md`:
+**1. Baseline reproduction (§5.1).** PTTEA's Table 1 with the released checkpoints,
+per slice and per volume, under the paper's settings and the per-slice settings used
+in the thesis.
 
-| baseline | Dice fg | Dice endo | Dice myo | IoU myo | ASD endo | ASD myo |
-|---|---|---|---|---|---|---|
-| no_adapt | 0.4242 | 0.4937 | 0.3548 | 0.2377 | 10.661 | 13.499 |
-| pttea | 0.6508 | 0.7182 | 0.5834 | 0.4240 | 10.487 | 8.081 |
-| pttea_evaltta | 0.6489 | 0.7145 | 0.5833 | 0.4238 | 10.638 | 8.201 |
-| pl_hard | 0.6669 | 0.7331 | 0.6007 | 0.4398 | 10.288 | 7.861 |
-| pl_hard_affine | 0.6675 | 0.7378 | 0.5971 | 0.4370 | 9.977 | 7.952 |
-| pl_confidence | 0.6682 | 0.7338 | 0.6025 | 0.4417 | 10.315 | 7.850 |
-| pl_entropy | 0.6462 | 0.7134 | 0.5791 | 0.4203 | 10.597 | 7.944 |
+```bash
+sbatch bash/reproduce_gpu.sh --dataset mnm   --data ~/Dataset/MnM/OpenDataset/Testing --only no_adapt pttea --batch_size 24 --lr 1e-2 --energy_mask --out results/upstream_mnm
+sbatch bash/reproduce_gpu.sh --dataset mnm   --data ~/Dataset/MnM/OpenDataset/Testing --only no_adapt pttea --batch_size 1  --lr 1e-3 --energy_mask --out results/final_mnm_crop
+sbatch bash/reproduce_gpu.sh --dataset myops --data ~/Dataset/MyoPS_Processed/all     --only no_adapt pttea --batch_size 1  --lr 1e-3 --energy_mask --out results/final_myops_crop
+bash bash/sweep_myops.sh && python scripts/collect_sweep.py myops          # lr x batch sweep behind the "thesis settings"
+```
+`scripts/reproduce.py` appends a "vs PTTEA Table 1" block to each RESULTS.md.
 
-The example slices are the hard cases the upstream demo picked, so absolute Dice is low;
-the ordering (adaptation helps a lot, pseudolabel adds ~1.5 Dice points over energy-only
-on this tiny set, entropy does not) is what matters. Two independent checks that the
-wrapper reproduces the originals:
+**2. Prepare M&Ms cine (§3.2, §3.3).** Resample to 1 mm, one 256x256 crop window per
+slice shared by all frames, ED/ES pairs for motion-model training and full frame
+sequences for adaptation. `--crop_from pred` centres the crop on the source model's own
+ED prediction (no ground truth used); the GT-centred crop is the upstream protocol.
 
-* `tests/test_losses.py::test_adapt_slice_equals_repo_loop` runs Nicole's
-  `eval_tta.adapt_and_predict` and `tta_wrapper.adapt_slice` on the same slice and asserts
-  identical predictions, probabilities (1e-6) and per-iteration losses, for all three strategies.
-* `test_matches_upstream_demo_notebook` reproduces the loss trajectory printed in
-  `external/pttea_seg/demo.ipynb` (iteration 0: −6.5427, iteration 9: −8.84 there vs −8.85 here on CPU).
-
-## The losses (the part that matters)
-
-`tta_wrapper/losses.py`, all pure tensor functions:
-
-```python
-import tta_wrapper as tw
-
-# TTA objective, one iteration (eval_tta.adapt_and_predict / run_pttea.py)
-parts = tw.tta_loss(seg_logits, energy_model, strategy='hard',
-                    warped_label=warped_prev_pred, pixel_weights=warped_prev_conf)
-parts.total, parts.energy, parts.pseudolabel
-
-tw.energy_loss(energy_logits)                   # -BCEWithLogits(E, 0) == -mean(softplus(E))
-tw.pseudolabel_ce_loss(logits, warped_label)    # 'hard'
-tw.pseudolabel_ce_loss(logits, warped_label, w) # 'confidence' : mean(CE_map * w)
-tw.entropy_loss(logits)                         # 'entropy'    : mean pixel entropy
-
-# energy-model training (train_energy.py)
-lbl = tw.patch_labels_l1(clean_onehot, perturbed_probs, n_blocks=16, threshold=50)  # utils.create_labels
-lbl = tw.patch_labels_iou(clean_onehot, perturbed_probs, n_blocks=16, iou_threshold=0.6)
-tw.energy_train_loss(energy_model(perturbed_probs), lbl)                             # BCEWithLogits
-
-# 2-channel pseudolabel seg model training (train_pseudolabel.py)
-tw.DiceCrossEntropyLoss(num_classes=3)          # 0.5*Dice + 0.5*CE
+```bash
+python scripts/prep_mnm_cine.py --data ~/Dataset/MnM/OpenDataset/Testing --out ~/Dataset/MnM_cine      --holdout 36
+python scripts/prep_mnm_cine.py --data ~/Dataset/MnM/OpenDataset/Testing --out ~/Dataset/MnM_cine_pred --holdout 36 --crop_from pred --only_holdout
 ```
 
-What the TTA objective is, in one line: for each test slice, copy the pretrained UNet,
-unfreeze only the BatchNorm affine parameters (running stats dropped, batch stats used),
-and take 10 Adam steps (lr 0.01) on
+**3. Train the motion model (§4.3).** AdaCS `train_vxm.py` unchanged, on the ED/ES pairs
+of the 100 training patients. The 36 hold-out patients are never seen.
 
-    L = −mean softplus(E(softmax f(x)))  +  1.0 · L_pl
-
-where `E` is the frozen patch-wise energy model (16×16 patch grid on 256×256, trained to
-output logit>0 for patches that match ground truth) and `L_pl` is Nicole's pseudolabel
-term: CE against the previous slice's prediction warped by Demons (or affine)
-registration, optionally weighted per pixel by the previous slice's warped max-softmax
-confidence, or replaced by the prediction entropy. On the first slice of each case `L_pl`
-is absent, so it reduces to plain PTTEA. `eval_tta.py` also early-stops when `L_pl`
-(or `L` when there is no `L_pl`) fails to improve by 1e-4 for 3 iterations.
-
-The adaptation loop is in `tta_wrapper/adapt.py` (`adapt_slice`, `adapt_sequence`), with
-the exact differences between `run_pttea.py` and `eval_tta.py` documented at the top of
-the file and both reproducible via `variant=`.
-
-## Problems found in the repo (none edited; all handled in the wrapper)
-
-1. **`eval_tta.py` crashes as committed.** `adapt_and_predict` returns 6 values
-   (`..., out_state, actual_iters`) but every caller unpacks 5 →
-   `ValueError: too many values to unpack` on the first slice. The last commit
-   ("add iteration flexibility") added the 6th return without updating callers, so the
-   reported eval_tta results must predate it. `tests/test_losses.py::test_repo_eval_tta_has_unpack_bug`
-   pins this. The wrapper calls the function and unpacks 6.
-2. **Does not import on Python ≥ 3.11.** `models/modelio.py` uses `inspect.getargspec`,
-   removed in 3.11. Patched in `_bootstrap.py`. (Upstream's `environment.yml` is Python 3.6 / CUDA 10.2.)
-3. **`torch.load` on torch ≥ 2.6** rejects the checkpoints (`weights_only=True` default,
-   pickled config dict). Patched in `_bootstrap.py`.
-4. `perturbation.py` builds a CUDA augmenter at import time, so `train_energy.py` cannot
-   even be imported on a CPU box; and `train_energy.py` hard-requires `wandb`. Only affects
-   energy-model training, which needs her data anyway.
-5. Data paths are hard-coded relative (`../../Dataset/<name>/test`, `../../Code/pttea_seg/MyoPS_Processed/test`);
-   the wrapper takes explicit paths.
-6. `run_pttea.py` shuffles a second `DataLoader` it never uses; harmless.
-
-## What you need from Nicole to reproduce the *rest*
-
-* `checkpoints/` from her machine: the seg + energy models she actually evaluated with,
-  and the 2-channel pseudolabel-conditioned UNet from `train_pseudolabel.py` (used by `eval_2ch.py`).
-* Processed datasets: `Dataset/ACDC/{train,val,test}` (.h5 or .mat slices), `Dataset/MnM/Testing`,
-  `Dataset/LVQuant/train`, `MyoPS_Processed/test` (produced by `setup_acdc.py`, `setup_myops.py`).
-* Her results table / the numbers she reports, to diff against `scripts/reproduce.py --data <path>`.
-
-Once those are in hand: `python scripts/reproduce.py --data /path/to/ACDC/test --seg_ckpt ... --energy_ckpt ... --device cuda`
-runs the same seven baselines on the full test set.
-
-## Week 3: learned registration for pseudolabels (AdaCS / VoxelMorph)
-
-`external/AdaCS` (Zhang et al., ECCV 2024) is a third unmodified submodule. Its
-`VxmDense` network maps (previous slice, current slice) to a displacement field
-`D_{t-1->t}` and `SpatialTransformer` (`models/voxelmorph/torch/layers.py`) warps
-the previous prediction with it: `Y~_t = Warp(Y^_{t-1}, D_{t-1->t})`. No pretrained
-weights are shipped, so the model is trained once, unsupervised, on MyoPS.
-
-```
-tta_wrapper/flow.py            FlowRegistrar: estimate_flow(prev, curr) -> (2,H,W); warp(); same
-                               call signature as Nicole's demons/affine so it plugs into adapt.REGISTRATION
-scripts/prep_myops_pairs.py    processed MyoPS slices -> adjacent-slice pairs in AdaCS's .mat format
-                               (train/ for registration training, holdout/ never seen by it)
-bash/adacs_train.sh            Slurm job that runs upstream train_vxm.py UNCHANGED via a sandbox of symlinks
-scripts/_compat_run.py         runs an upstream script with the py3.11/torch compat patches
-scripts/eval_registration.py   Dice(warp(GT_{t-1}), GT_t) for identity / demons / affine / vxm + overlays
-scripts/reproduce.py --registration vxm --flow_ckpt ...   use the learned flow inside the TTA baselines
-scripts/prep_mnm_cine.py       M&Ms cine -> ED/ES time-frame pairs (AdaCS format) + all-frame sequences, ONE crop per slice
-scripts/prep_mnm_consec_pairs.py consecutive-frame training pairs (NB: diluting ED/ES pairs with these made the model under-shoot)
-scripts/chain_flow.py          chain the flow across frames (--stride), compose, consistency mask, score at the end frame
-scripts/energy_calibration.py  is the energy model an oracle for pseudolabel quality? (patch energy vs patch IoU against GT)
-scripts/error_saliency.py      error maps + input-gradient saliency at ES, source vs adapted; where the error sits
-scripts/build_week6.py         Week 6: per-sequence dataset (dDice vs energy / displacement / size / vendor) + OLS with patient-clustered SEs
-scripts/run_cine_tta.py        Week 5: sequential TTA over frames, 4 settings, scored at ED and ES; bash/cine_tta.sh runs it
-scripts/diagnose_flow.py       direction / interpolation / reconstruction-error / overfit checks on the flow
-                               (writes DIAGNOSIS.md + per-pair figures; see its docstring)
+```bash
+sbatch bash/adacs_train.sh ~/Dataset/MnM_cine/pairs_edes ~/adacs_mnm 180      # checkpoint: ls ~/adacs_mnm | tail -1
+python scripts/chain_flow.py --frames ~/Dataset/MnM_cine/frames/holdout --flow_ckpt ~/adacs_mnm/motion_0160.pt --stride 5   # stride choice: warp GT_ED -> ES
 ```
 
-Extra deps: `neurite pystrum packaging` (wrapper) and `wandb` (training script only; run offline).
+**4. Sequential adaptation, all arms (§5.2 to §5.4).** `scripts/run_cine_tta.py` walks
+each slice with `--stride 5`, both directions, five arms, and writes per-frame and
+per-slice csvs plus RESULTS.md. `bash/final_runs.sh` runs the final configuration
+(carried state, lambda_P = 5) on both crops and builds the regression dataset.
+
+```bash
+sbatch bash/final_runs.sh ~/adacs_mnm/motion_0160.pt
+```
+
+**5. Sensitivity (§5.5) and pseudolabel reliability (§5.7).**
+
+```bash
+sbatch bash/cine_sweep.sh ~/adacs_mnm/motion_0160.pt            # 14 settings, ED->ES, GT crop   -> results/cine_sweep/*/metrics.json
+sbatch bash/energy_weight_sweep.sh ~/adacs_mnm/motion_0160.pt   # energy calibration + energy-weighted pseudolabel -> results/energy_calib, results/ew_sweep
+```
+`scripts/energy_calibration.py` writes CALIBRATION.md (patch energy vs patch IoU, AUC);
+the sweep summary loop at the bottom of each bash script prints the per-arm table.
+
+**6. Error analysis (§5.6).**
+
+```bash
+python scripts/error_saliency.py --frames ~/Dataset/MnM_cine/frames/holdout --flow_ckpt ~/adacs_mnm/motion_0160.pt --device cuda --out results/error_saliency
+```
+
+**7. Econometrics (§3.4, §6).** One row per patient x slice x direction x arm, outcome
+= end-frame Myo Dice minus no-adaptation Dice, covariates measured before adaptation,
+OLS with patient-clustered SEs.
+
+```bash
+python scripts/build_week6.py   --runs results/final/predcrop_both --meta ~/Dataset/MnM/OpenDataset/*.csv --out results/week6_final_predcrop   # dataset + specs (1)-(3) -> REGRESSIONS.md
+python scripts/week6_summary.py --dataset results/week6_final_predcrop/week6_dataset.csv   # covariate table, decile effects, top-coding, paired arm tests -> SUMMARY.md
+python scripts/week6_robust.py  --dataset results/week6_final_predcrop/week6_dataset.csv   # median regression, direction interaction -> ROBUST.md
+```
+
+## Adaptation loop in one paragraph
+
+For each visited frame the UNet is put in TENT mode: all weights frozen except the
+BatchNorm scale and shift, running statistics dropped so each layer normalises with the
+test image's own statistics (`adapt.configure_model_for_tent`). Up to 10 Adam steps
+(lr 1e-3, early stop on the loss) minimise
+
+    L = lambda_E * ( -mean softplus(E(softmax f(x))) )  +  lambda_P * CE(f(x), warp(y_prev))
+
+where `E` is the frozen patch-wise energy model (16x16 patches on 256x256) and
+`warp(y_prev)` is the previous visited frame's prediction moved by the AdaCS flow with
+nearest-neighbour sampling. The adapted parameters carry forward to the next frame. The
+arms are `(lambda_E, lambda_P)` = (0,0) BN only, (1,0) energy, (0,5) pseudolabel,
+(1,5) energy + pseudolabel; no-adaptation keeps the ACDC statistics and takes no step.
+PTTEA's energy cleanup (patches scoring below 0.5 set to background) is applied in every
+adapted arm.
+
+## Upstream code notes
+
+`external/` is never edited. `tta_wrapper/_bootstrap.py` patches, at import time, the
+things needed to run it on Python 3.11 / torch 2.x: `inspect.getargspec` in
+`models/modelio.py`, `torch.load(weights_only=True)` on the pickled checkpoints, and the
+6-vs-5 return-value mismatch in `pseudolabel/eval_tta.py`. `tests/test_losses.py` checks
+that `adapt_slice` reproduces `eval_tta.adapt_and_predict` to 1e-6 and the loss trajectory
+in `pttea_seg/demo.ipynb`.
+
+## Citations
+
+Zhang et al., *Progressive Test Time Energy Adaptation for Medical Image Segmentation*, ICCV 2025 (arXiv:2503.16616).
+Zhang et al., *Adaptive Correspondence Scoring for Unsupervised Medical Image Registration*, ECCV 2024.
+Campello et al., *Multi-Centre, Multi-Vendor and Multi-Disease Cardiac Segmentation: The M&Ms Challenge*, IEEE TMI 2021.
+Bernard et al., *Deep Learning Techniques for Automatic MRI Cardiac Multi-Structures Segmentation and Diagnosis*, IEEE TMI 2018.

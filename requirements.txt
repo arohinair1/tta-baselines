@@ -14,3 +14,8 @@ neurite
 pystrum
 packaging
 scikit-image
+
+# regressions (scripts/build_week6.py, week6_summary.py, week6_robust.py)
+pandas
+statsmodels
+matplotlib

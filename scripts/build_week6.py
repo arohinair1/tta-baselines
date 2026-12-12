@@ -27,7 +27,7 @@ Regressions (OLS, standard errors clustered by patient):
 Usage (Bouchet):
   pip install --user pandas statsmodels          # once
   python scripts/build_week6.py --runs results/cine_sweep/base results/cine_sweep/carry_lp5 \
-      --meta ~/Dataset/MnM/OpenDataset/211230_M\&Ms_Dataset_information_diagnosis_opendataset.csv --out results/week6
+      --meta ~/Dataset/MnM/OpenDataset/211230_M&Ms_Dataset_information_diagnosis_opendataset.csv --out results/week6
 """
 from __future__ import annotations
 
